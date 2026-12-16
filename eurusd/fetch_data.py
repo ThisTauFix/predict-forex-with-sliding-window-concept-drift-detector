@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
+import warnings
+warnings.filterwarnings("ignore")
+
 import fcntl
 import json
 import os
 import pickle
 import random
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -15,7 +19,7 @@ import yfinance as yf
 from dotenv import load_dotenv
 
 # ==============================================================================
-# KONFIGURASI UTAMA (Samakan dengan Seed.ipynb & Skrip python 2.py)
+# KONFIGURASI UTAMA (Samakan dengan Seed.ipynb & operate_model.py)
 # ==============================================================================
 PAIR = "eurusd"
 WINDOW = 60
@@ -37,6 +41,9 @@ SCALER_PATH = BASE_DIR / "Scaler" / "Minmax_scaler.pkl"
 STATE_PATH = BASE_DIR / f"state_{PAIR.lower()}_{WINDOW}_{THRESHOLD}.json"
 QUEUE_PATH = BASE_DIR / f"queue_{PAIR.lower()}.json"
 LOCK_PATH = BASE_DIR / f".lock_{PAIR.lower()}_io.lock"
+
+OPERATE_SCRIPT_PATH = BASE_DIR / "operate_model.py"
+OPERATE_LOG_PATH = BASE_DIR / "cron_operate.log"
 
 
 def log_msg(msg: str):
@@ -85,7 +92,7 @@ def fetch_latest_closed_candle(ticker: str, max_retries: int = 4) -> pd.Series:
                 df.columns = df.columns.get_level_values(0)
 
             df.index = pd.to_datetime(df.index, utc=True)
-            df.sort_index(inplace=True)
+            df = df.sort_index()
             df = df[~df.index.duplicated(keep="last")]
             df.columns = df.columns.str.lower()
 
@@ -115,6 +122,34 @@ def atomic_write_json(path: Path, payload):
     os.replace(tmp_path, path)
 
 
+def trigger_operate_model():
+    if not OPERATE_SCRIPT_PATH.exists():
+        log_msg(f"ERROR: File {OPERATE_SCRIPT_PATH.name} tidak ditemukan.")
+        return
+
+    log_msg(f"Menjalankan {OPERATE_SCRIPT_PATH.name} secara otomatis...")
+    env = os.environ.copy()
+    env["TF_CPP_MIN_LOG_LEVEL"] = "3"
+    env["ABSL_MIN_LOG_LEVEL"] = "2"
+
+    with open(OPERATE_LOG_PATH, "a") as op_log:
+        result = subprocess.run(
+            [sys.executable, str(OPERATE_SCRIPT_PATH)],
+            cwd=str(BASE_DIR),
+            stdout=op_log,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+
+    if result.returncode == 0:
+        log_msg(f"{OPERATE_SCRIPT_PATH.name} selesai dijalankan (exit code 0).")
+    else:
+        log_msg(
+            f"WARNING: {OPERATE_SCRIPT_PATH.name} selesai dengan exit code {result.returncode}. "
+            f"Periksa {OPERATE_LOG_PATH.name}."
+        )
+
+
 def main():
     if not NEON_DB_URL:
         log_msg("ERROR: Variabel NEON_DB_URL belum diatur di dalam file .env.")
@@ -140,6 +175,8 @@ def main():
     candle_ts_iso = candle_ts.isoformat()
 
     init_db()
+
+    has_new_data = False
 
     with open(LOCK_PATH, "w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -221,7 +258,12 @@ def main():
         state["recent_scaled_rows"] = recent_scaled_rows
         atomic_write_json(STATE_PATH, state)
 
+        has_new_data = True
         log_msg(f"Queue diperbarui (total item dalam antrian: {len(queue_data)}).")
+
+    # Panggil operate_model.py SETELAH blok LOCK_PATH keluar agar tidak terjadi deadlock I/O
+    if has_new_data:
+        trigger_operate_model()
 
 
 if __name__ == "__main__":
