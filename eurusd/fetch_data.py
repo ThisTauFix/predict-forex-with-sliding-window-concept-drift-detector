@@ -85,7 +85,7 @@ def fetch_latest_closed_candle(ticker: str, max_retries: int = 4) -> pd.Series:
                 df.columns = df.columns.get_level_values(0)
 
             df.index = pd.to_datetime(df.index, utc=True)
-            df.sort_index(inplace=True)
+            df = df.sort_index()
             df = df[~df.index.duplicated(keep="last")]
             df.columns = df.columns.str.lower()
 
@@ -139,8 +139,6 @@ def main():
     candle_ts: pd.Timestamp = latest_row.name
     candle_ts_iso = candle_ts.isoformat()
 
-    init_db()
-
     with open(LOCK_PATH, "w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
 
@@ -155,6 +153,8 @@ def main():
                     f"Pasar libur / tidak ada candle baru (timestamp={candle_ts_iso} == last={last_real_ts_str}). Skip."
                 )
                 return
+
+        init_db()
 
         open_val = float(latest_row["open"])
         high_val = float(latest_row["high"])
