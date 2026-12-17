@@ -6,6 +6,7 @@ import os
 import pickle
 import sys
 import warnings
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -86,7 +87,7 @@ def init_db():
         detail JSONB
     );
     """
-    with get_db_conn() as conn:
+    with closing(get_db_conn()) as conn:
         with conn.cursor() as cur:
             cur.execute(ddl)
         conn.commit()
@@ -105,7 +106,7 @@ def inverse_transform_hlc(scaler, y_scaled: np.ndarray) -> np.ndarray:
 
 
 def insert_prediction_to_db(ts_dt, y_pred_unscaled: np.ndarray, y_pred_scaled: np.ndarray):
-    with get_db_conn() as conn:
+    with closing(get_db_conn()) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -385,7 +386,7 @@ def main():
                     rmse_window = float(np.sqrt(np.mean(error_window)))
                     log_msg(f"[{targ_ts_str}] RMSE SW = {rmse_window:.6f} (Threshold = {rmse_threshold:.6f})")
 
-                    with get_db_conn() as conn:
+                    with closing(get_db_conn()) as conn:
                         with conn.cursor() as cur:
                             cur.execute(
                                 """
@@ -439,7 +440,7 @@ def main():
                                 "epochs": ft_epochs,
                                 "batch_size": ft_bs,
                             }
-                            with get_db_conn() as conn:
+                            with closing(get_db_conn()) as conn:
                                 with conn.cursor() as cur:
                                     cur.execute(
                                         """
@@ -478,7 +479,7 @@ def main():
                                 "rmse_window": rmse_window,
                                 "change_to": best_rel,
                             }
-                            with get_db_conn() as conn:
+                            with closing(get_db_conn()) as conn:
                                 with conn.cursor() as cur:
                                     cur.execute(
                                         """
