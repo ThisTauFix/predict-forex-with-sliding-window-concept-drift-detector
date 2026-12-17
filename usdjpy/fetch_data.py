@@ -180,7 +180,7 @@ def main():
         sys.exit(1)
 
     # Dibatasi 0-15 detik agar selesai jauh sebelum operate_model.py berjalan di +3 menit
-    initial_sleep = random.uniform(0.0, 15.0)
+    initial_sleep = random.uniform(45.0, 100.0)
     log_msg(f"Menunggu random sleep {initial_sleep:.2f} detik...")
     time.sleep(initial_sleep)
 
