@@ -9,13 +9,15 @@ import pickle
 import random
 import sys
 import time
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import dukascopy_python as duka
 import pandas as pd
 import psycopg2
-import requests
 from dotenv import load_dotenv
+from dukascopy_python.instruments import I_EUR_USD, I_USD_JPY
 
 # ==============================================================================
 # KONFIGURASI UTAMA (Samakan dengan Seed.ipynb & operate_model.py)
@@ -29,60 +31,31 @@ INITIAL_SLEEP_MAX = 6.0
 RETRY_SLEEP_SEC = 10.0
 MAX_RETRIES = 4
 
+DEFAULT_LOOKBACK_DAYS = 3      # Minimal 3 hari agar mencakup penutupan Jumat
+LOOKBACK_BUFFER_HOURS = 6      # Buffer saat menyambung dari last_real_ts
+MAX_CHUNK_DAYS = 30            # Pecah request jika downtime > 30 hari
+CHUNK_SLEEP_SEC = 1.5
+
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 
 NEON_DB_URL = os.getenv("NEON_DB_URL")
-TWELVEDATA_URL = "https://api.twelvedata.com/time_series"
 
-
-def load_twelvedata_api_keys() -> list[tuple[str, str]]:
-    candidates = [
-        ("UTAMA", (os.getenv("TWELVEDATA_API_KEY") or "").strip()),
-        ("CADANGAN", (os.getenv("TWELVEDATA_API_KEY_BACKUP") or "").strip()),
-    ]
-    keys: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for label, key in candidates:
-        if key and key not in seen:
-            keys.append((label, key))
-            seen.add(key)
-    return keys
-
-
-TWELVEDATA_API_KEYS = load_twelvedata_api_keys()
-
-PAIR_TICKER_MAP = {
-    "eurusd": "EUR/USD",
-    "usdjpy": "USD/JPY",
+PAIR_INSTRUMENT_MAP = {
+    "eurusd": I_EUR_USD,
+    "usdjpy": I_USD_JPY,
 }
-TD_SYMBOL = PAIR_TICKER_MAP.get(PAIR.lower(), f"{PAIR[:3].upper()}/{PAIR[3:].upper()}")
+if PAIR.lower() not in PAIR_INSTRUMENT_MAP:
+    raise ValueError(
+        f"PAIR '{PAIR}' belum didukung. Pilihan tersedia: {list(PAIR_INSTRUMENT_MAP.keys())}"
+    )
+DUKA_INSTRUMENT = PAIR_INSTRUMENT_MAP[PAIR.lower()]
 
 CONFIG_PATH = BASE_DIR / f"initial_model_{PAIR.lower()}_config.json"
 SCALER_PATH = BASE_DIR / "Scaler" / "Minmax_scaler.pkl"
 STATE_PATH = BASE_DIR / f"state_{PAIR.lower()}_{WINDOW}_{THRESHOLD}.json"
 QUEUE_PATH = BASE_DIR / f"queue_{PAIR.lower()}.json"
 LOCK_PATH = BASE_DIR / f".lock_{PAIR.lower()}_io.lock"
-
-
-class TwelveDataRateLimitError(RuntimeError):
-    pass
-
-
-def is_rate_limit_error(code, message: str) -> bool:
-    if str(code) == "429":
-        return True
-    msg_lower = (message or "").lower()
-    limit_keywords = (
-        "api credits",
-        "rate limit",
-        "too many requests",
-        "run out of",
-        "limit exceeded",
-        "daily limit",
-        "quota",
-    )
-    return any(kw in msg_lower for kw in limit_keywords)
 
 
 def log_msg(msg: str):
@@ -93,14 +66,6 @@ def log_msg(msg: str):
 def to_utc_timestamp(ts_val) -> pd.Timestamp:
     ts = pd.Timestamp(ts_val)
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
-
-
-
-def calc_outputsize(last_real_ts: pd.Timestamp | None, current_hour_utc: pd.Timestamp) -> int:
-    if last_real_ts is None:
-        return 24
-    hours_since = max(0, int((current_hour_utc - last_real_ts).total_seconds() // 3600))
-    return max(10, min(5000, hours_since + 5))
 
 
 def get_db_conn():
@@ -125,97 +90,97 @@ def init_db(conn):
             cur.execute(ddl)
 
 
+def normalize_dukascopy_df(candles) -> pd.DataFrame:
+    df = duka.to_dataframe(candles)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close"])
+
+    df = df.copy()
+    df.columns = [str(c).strip().lower() for c in df.columns]
+
+    if not isinstance(df.index, pd.DatetimeIndex):
+        for ts_col in ("timestamp", "datetime", "time", "date"):
+            if ts_col in df.columns:
+                df = df.set_index(ts_col)
+                break
+
+    required_cols = {"open", "high", "low", "close"}
+    if not required_cols.issubset(df.columns):
+        raise ValueError(f"Kolom wajib tidak lengkap dari Dukascopy: {list(df.columns)}")
+
+    df.index = pd.to_datetime(df.index, utc=True)
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    df = df[["open", "high", "low", "close"]]
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    return df
+
+
+def fetch_dukascopy_range(instrument, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
+    chunks: list[pd.DataFrame] = []
+    chunk_start = start_dt
+
+    while chunk_start < end_dt:
+        chunk_end = min(chunk_start + timedelta(days=MAX_CHUNK_DAYS), end_dt)
+        candles = duka.fetch_candles(
+            instrument=instrument,
+            interval=1,
+            time_unit=duka.TimeUnit.HOUR,
+            offer_side=duka.OfferSide.BID,
+            start=chunk_start,
+            end=chunk_end,
+        )
+        df_chunk = normalize_dukascopy_df(candles)
+        if not df_chunk.empty:
+            chunks.append(df_chunk)
+
+        chunk_start = chunk_end
+        if chunk_start < end_dt:
+            time.sleep(CHUNK_SLEEP_SEC)
+
+    if not chunks:
+        return pd.DataFrame(columns=["open", "high", "low", "close"])
+
+    df_all = pd.concat(chunks).sort_index()
+    df_all = df_all[~df_all.index.duplicated(keep="last")]
+    return df_all
+
+
 def fetch_closed_candles_df(
-    symbol: str,
-    api_keys: list[tuple[str, str]],
+    instrument,
     last_real_ts: pd.Timestamp | None,
     max_retries: int = MAX_RETRIES,
-) -> tuple[pd.DataFrame, pd.Timestamp | None, str]:
-    if not api_keys:
-        raise RuntimeError(
-            "Tidak ada API key Twelve Data yang ditemukan di .env "
-            "(isi TWELVEDATA_API_KEY dan/atau TWELVEDATA_API_KEY_BACKUP)."
-        )
-
+) -> pd.DataFrame:
     last_err = None
-    key_idx = 0
-    attempt = 1
 
-    while attempt <= max_retries:
-        key_label, api_key = api_keys[key_idx]
+    for attempt in range(1, max_retries + 1):
         try:
-            current_hour_utc = pd.Timestamp.now(tz="UTC").floor("h")
-            outputsize = calc_outputsize(last_real_ts, current_hour_utc)
+            end_dt = datetime.now(timezone.utc)
+            default_start = end_dt - timedelta(days=DEFAULT_LOOKBACK_DAYS)
 
-            resp = requests.get(
-                TWELVEDATA_URL,
-                params={
-                    "symbol": symbol,
-                    "interval": "1h",
-                    "outputsize": outputsize,
-                    "timezone": "UTC",
-                    "order": "ASC",
-                    "apikey": api_key,
-                },
-                timeout=15,
-            )
+            if last_real_ts is not None:
+                resume_start = (last_real_ts - pd.Timedelta(hours=LOOKBACK_BUFFER_HOURS)).to_pydatetime()
+                start_dt = min(default_start, resume_start)
+            else:
+                start_dt = default_start
 
-            payload = None
-            try:
-                payload = resp.json()
-            except ValueError:
-                payload = None
-
-            if resp.status_code == 429:
-                msg = payload.get("message", resp.text) if isinstance(payload, dict) else resp.text
-                raise TwelveDataRateLimitError(f"HTTP 429: {msg}")
-
-            resp.raise_for_status()
-
-            if not isinstance(payload, dict):
-                raise ValueError("Respons Twelve Data bukan format JSON valid.")
-
-            if payload.get("status") == "error" or "values" not in payload:
-                code = payload.get("code")
-                msg = str(payload.get("message", payload))
-                if is_rate_limit_error(code, msg):
-                    raise TwelveDataRateLimitError(f"code={code}: {msg}")
-                raise RuntimeError(f"Twelve Data API error ({code}): {msg}")
-
-            values = payload["values"]
-            if not values:
-                raise ValueError("Respons values kosong dari Twelve Data.")
-
-            df = pd.DataFrame(values)
-            required_cols = {"datetime", "open", "high", "low", "close"}
-            if not required_cols.issubset(df.columns):
-                raise ValueError(f"Kolom wajib tidak lengkap dari Twelve Data: {list(df.columns)}")
-
-            df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
-            df = df.set_index("datetime").sort_index()
-            df = df[~df.index.duplicated(keep="last")]
-            df = df[["open", "high", "low", "close"]]
-
-            for col in ["open", "high", "low", "close"]:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df = fetch_dukascopy_range(instrument, start_dt, end_dt)
+            if df.empty:
+                raise ValueError("Data kosong dari Dukascopy.")
 
             nan_mask = df.isna().any(axis=1)
             nan_timestamps = df.index[nan_mask]
-            df = df[~nan_mask]
-
-            live_df = df[df.index >= current_hour_utc]
-            live_ts = live_df.index[-1] if not live_df.empty else None
-            df_closed = df[df.index < current_hour_utc]
+            # Data paling akhir Dukascopy sudah berstatus closed, jadi langsung dipakai seluruhnya
+            df_closed = df[~nan_mask]
 
             if df_closed.empty:
-                raise ValueError(
-                    f"Belum ada candle closed valid (< {current_hour_utc.isoformat()}) dari Twelve Data."
-                )
+                raise ValueError("Seluruh baris dari Dukascopy bernilai NaN.")
 
             nan_after_last = (
-                nan_timestamps[
-                    (nan_timestamps > last_real_ts) & (nan_timestamps < current_hour_utc)
-                ]
+                nan_timestamps[nan_timestamps > last_real_ts]
                 if last_real_ts is not None
                 else pd.DatetimeIndex([])
             )
@@ -227,7 +192,6 @@ def fetch_closed_candles_df(
                 )
                 if attempt < max_retries:
                     time.sleep(RETRY_SLEEP_SEC)
-                    attempt += 1
                     continue
 
             closed_last_ts = df_closed.index[-1]
@@ -235,7 +199,7 @@ def fetch_closed_candles_df(
             if last_real_ts is not None and closed_last_ts < last_real_ts:
                 last_row = df_closed.iloc[-1]
                 log_msg(
-                    f"WARNING: Twelve Data mengembalikan data stale/mundur "
+                    f"WARNING: Dukascopy mengembalikan data stale/mundur "
                     f"(closed={closed_last_ts.isoformat()} < last_saved={last_real_ts.isoformat()} | "
                     f"O={last_row['open']:.5f}, H={last_row['high']:.5f}, "
                     f"L={last_row['low']:.5f}, C={last_row['close']:.5f}) "
@@ -243,45 +207,26 @@ def fetch_closed_candles_df(
                 )
                 if attempt < max_retries:
                     time.sleep(RETRY_SLEEP_SEC)
-                    attempt += 1
                     continue
 
             if last_real_ts is not None and df_closed.index[0] > last_real_ts:
                 log_msg(
-                    f"WARNING: Candle tertua dari Twelve Data ({df_closed.index[0].isoformat()}) "
+                    f"WARNING: Candle tertua dari Dukascopy ({df_closed.index[0].isoformat()}) "
                     f"lebih baru dari last_saved ({last_real_ts.isoformat()}). "
-                    "Kemungkinan jeda downtime melebihi outputsize=5000."
+                    "Kemungkinan terjadi gap data atau periode libur panjang."
                 )
 
-            return df_closed, live_ts, key_label
-
-        except TwelveDataRateLimitError as exc:
-            last_err = exc
-            log_msg(f"WARNING: API key Twelve Data {key_label} mengalami limit: {exc}")
-            if key_idx + 1 < len(api_keys):
-                key_idx += 1
-                next_label = api_keys[key_idx][0]
-                log_msg(f"Beralih ke API key Twelve Data {next_label} dan mencoba ulang segera...")
-                continue
-
-            log_msg(
-                f"Semua API key Twelve Data sudah dicoba pada percobaan {attempt}/{max_retries}."
-            )
-            if attempt < max_retries:
-                time.sleep(RETRY_SLEEP_SEC)
-            attempt += 1
+            return df_closed
 
         except Exception as exc:
             last_err = exc
             log_msg(
-                f"Percobaan {attempt}/{max_retries} gagal mengambil Twelve Data "
-                f"(key {key_label}): {exc}"
+                f"Percobaan {attempt}/{max_retries} gagal mengambil data Dukascopy: {exc}"
             )
             if attempt < max_retries:
                 time.sleep(RETRY_SLEEP_SEC)
-            attempt += 1
 
-    raise RuntimeError(f"Gagal mengambil data Twelve Data setelah {max_retries} percobaan: {last_err}")
+    raise RuntimeError(f"Gagal mengambil data Dukascopy setelah {max_retries} percobaan: {last_err}")
 
 
 def atomic_write_json(path: Path, payload):
@@ -294,13 +239,6 @@ def atomic_write_json(path: Path, payload):
 def main():
     if not NEON_DB_URL:
         log_msg("ERROR: Variabel NEON_DB_URL belum diatur di dalam file .env.")
-        sys.exit(1)
-
-    if not TWELVEDATA_API_KEYS:
-        log_msg(
-            "ERROR: Variabel TWELVEDATA_API_KEY (atau TWELVEDATA_API_KEY_BACKUP) "
-            "belum diatur di dalam file .env."
-        )
         sys.exit(1)
 
     initial_sleep = random.uniform(INITIAL_SLEEP_MIN, INITIAL_SLEEP_MAX)
@@ -326,13 +264,11 @@ def main():
         else None
     )
 
-    df_closed, live_ts, used_key_label = fetch_closed_candles_df(
-        TD_SYMBOL,
-        api_keys=TWELVEDATA_API_KEYS,
+    df_closed = fetch_closed_candles_df(
+        DUKA_INSTRUMENT,
         last_real_ts=last_ts_hint,
         max_retries=MAX_RETRIES,
     )
-    live_ts_iso = live_ts.isoformat() if live_ts is not None else "belum ada"
 
     with open(LOCK_PATH, "w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -349,9 +285,8 @@ def main():
 
             if latest_ts < last_real_ts:
                 log_msg(
-                    f"Data Twelve Data basi/mundur "
-                    f"(closed={latest_ts_iso} < last={last_real_ts_str} | "
-                    f"key={used_key_label} | live={live_ts_iso}). "
+                    f"Data Dukascopy basi/mundur "
+                    f"(closed={latest_ts_iso} < last={last_real_ts_str}). "
                     "Skip tanpa menyentuh DB."
                 )
                 return
@@ -359,8 +294,7 @@ def main():
             if latest_ts == last_real_ts:
                 log_msg(
                     f"Belum ada perubahan data / candle closed baru (market tutup atau belum rilis) "
-                    f"(closed={latest_ts_iso} == last={last_real_ts_str} | "
-                    f"key={used_key_label} | live={live_ts_iso}). Skip."
+                    f"(closed={latest_ts_iso} == last={last_real_ts_str}). Skip."
                 )
                 return
 
@@ -390,8 +324,7 @@ def main():
         prev_ts_check = last_real_ts
         alpha = 2.0 / (9.0 + 1.0)
 
-        conn = get_db_conn()
-        try:
+        with closing(get_db_conn()) as conn:
             init_db(conn)
 
             for candle_ts, row in new_rows.iterrows():
@@ -402,7 +335,6 @@ def main():
                 close_val = float(row["close"])
 
                 if prev_ts_check is not None and (candle_ts - prev_ts_check) > pd.Timedelta(hours=1):
-                    # [BERUBAH] Log informasi murni tanpa asumsi akhir pekan/libur
                     log_msg(
                         f"INFO: Jeda waktu terdeteksi antara {prev_ts_check.isoformat()} dan {candle_ts_iso}."
                     )
@@ -424,8 +356,7 @@ def main():
                         )
                 log_msg(
                     f"Data baru disimpan ke data_real: {candle_ts_iso} | "
-                    f"Close={close_val:.5f}, EMA={ema_val:.5f} "
-                    f"(key={used_key_label}, live={live_ts_iso})"
+                    f"Close={close_val:.5f}, EMA={ema_val:.5f}"
                 )
 
                 scaled_open = float(scaler_price.transform([[open_val]])[0, 0])
@@ -463,8 +394,6 @@ def main():
 
                 prev_ema = ema_val
                 prev_ts_check = candle_ts
-        finally:
-            conn.close()
 
         log_msg(f"Queue diperbarui (total item dalam antrian: {len(queue_data)}).")
 
