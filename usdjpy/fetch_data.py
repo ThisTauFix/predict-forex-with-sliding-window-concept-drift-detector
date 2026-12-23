@@ -20,11 +20,12 @@ from dotenv import load_dotenv
 from dukascopy_python.instruments import I_EUR_USD, I_USD_JPY
 
 # ==============================================================================
-# KONFIGURASI UTAMA (Samakan dengan Seed.ipynb & operate_model.py)
+# KONFIGURASI UTAMA (Samakan dengan seed.ipynb & operate_model.py)
 # ==============================================================================
 PAIR = "usdjpy"
-WINDOW = 40
-THRESHOLD = 1.3
+WINDOW = 60
+THRESHOLD = 1.1
+N_FEATURES = 4  # open, high, low, close (tanpa EMA)
 
 INITIAL_SLEEP_MIN = 4.0
 INITIAL_SLEEP_MAX = 6.0
@@ -81,9 +82,9 @@ def init_db(conn):
         open DOUBLE PRECISION NOT NULL,
         high DOUBLE PRECISION NOT NULL,
         low DOUBLE PRECISION NOT NULL,
-        close DOUBLE PRECISION NOT NULL,
-        ema DOUBLE PRECISION NOT NULL
+        close DOUBLE PRECISION NOT NULL
     );
+    ALTER TABLE data_real DROP COLUMN IF EXISTS ema;
     """
     with conn:
         with conn.cursor() as cur:
@@ -246,7 +247,7 @@ def main():
     time.sleep(initial_sleep)
 
     if not STATE_PATH.exists():
-        log_msg(f"ERROR: File state {STATE_PATH.name} tidak ditemukan. Jalankan Seed.ipynb terlebih dahulu.")
+        log_msg(f"ERROR: File state {STATE_PATH.name} tidak ditemukan. Jalankan seed.ipynb terlebih dahulu.")
         sys.exit(1)
 
     with open(CONFIG_PATH, "r") as f:
@@ -275,6 +276,14 @@ def main():
 
         with open(STATE_PATH, "r") as f:
             state = json.load(f)
+
+        recent_scaled_rows = [list(r) for r in state.get("recent_scaled_rows", [])]
+        if any(len(r) != N_FEATURES for r in recent_scaled_rows):
+            log_msg(
+                f"ERROR: Jumlah fitur pada recent_scaled_rows tidak sama dengan {N_FEATURES} "
+                "(kemungkinan state lama masih menyertakan EMA). Jalankan ulang seed.ipynb."
+            )
+            sys.exit(1)
 
         last_real_ts_str = state.get("last_real_timestamp")
         last_real_ts = to_utc_timestamp(last_real_ts_str) if last_real_ts_str is not None else None
@@ -313,16 +322,13 @@ def main():
                 "Memproses secara berurutan..."
             )
 
-        recent_scaled_rows = [list(r) for r in state.get("recent_scaled_rows", [])]
         if QUEUE_PATH.exists():
             with open(QUEUE_PATH, "r") as f:
                 queue_data = json.load(f)
         else:
             queue_data = []
 
-        prev_ema = state.get("last_ema")
         prev_ts_check = last_real_ts
-        alpha = 2.0 / (9.0 + 1.0)
 
         with closing(get_db_conn()) as conn:
             init_db(conn)
@@ -339,33 +345,27 @@ def main():
                         f"INFO: Jeda waktu terdeteksi antara {prev_ts_check.isoformat()} dan {candle_ts_iso}."
                     )
 
-                if prev_ema is None:
-                    ema_val = close_val
-                else:
-                    ema_val = alpha * close_val + (1.0 - alpha) * float(prev_ema)
-
                 with conn:
                     with conn.cursor() as cur:
                         cur.execute(
                             """
-                            INSERT INTO data_real (timestamp, open, high, low, close, ema)
-                            VALUES (%s, %s, %s, %s, %s, %s)
+                            INSERT INTO data_real (timestamp, open, high, low, close)
+                            VALUES (%s, %s, %s, %s, %s)
                             ON CONFLICT (timestamp) DO NOTHING
                             """,
-                            (candle_ts.to_pydatetime(), open_val, high_val, low_val, close_val, ema_val),
+                            (candle_ts.to_pydatetime(), open_val, high_val, low_val, close_val),
                         )
                 log_msg(
                     f"Data baru disimpan ke data_real: {candle_ts_iso} | "
-                    f"Close={close_val:.5f}, EMA={ema_val:.5f}"
+                    f"O={open_val:.5f}, H={high_val:.5f}, L={low_val:.5f}, C={close_val:.5f}"
                 )
 
                 scaled_open = float(scaler_price.transform([[open_val]])[0, 0])
                 scaled_high = float(scaler_price.transform([[high_val]])[0, 0])
                 scaled_low = float(scaler_price.transform([[low_val]])[0, 0])
                 scaled_close = float(scaler_price.transform([[close_val]])[0, 0])
-                scaled_ema = float(scaler_price.transform([[ema_val]])[0, 0])
 
-                new_scaled_feature_row = [scaled_open, scaled_high, scaled_low, scaled_close, scaled_ema]
+                new_scaled_feature_row = [scaled_open, scaled_high, scaled_low, scaled_close]
                 new_scaled_target = [scaled_high, scaled_low, scaled_close]
 
                 recent_scaled_rows.append(new_scaled_feature_row)
@@ -388,11 +388,10 @@ def main():
                 atomic_write_json(QUEUE_PATH, queue_data)
 
                 state["last_real_timestamp"] = candle_ts_iso
-                state["last_ema"] = ema_val
                 state["recent_scaled_rows"] = recent_scaled_rows
+                state.pop("last_ema", None)
                 atomic_write_json(STATE_PATH, state)
 
-                prev_ema = ema_val
                 prev_ts_check = candle_ts
 
         log_msg(f"Queue diperbarui (total item dalam antrian: {len(queue_data)}).")
