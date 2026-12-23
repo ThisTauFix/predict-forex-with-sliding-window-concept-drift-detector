@@ -1,1 +1,1 @@
-{"learning_rate": 0.0094844990296992, "epochs": 92, "lag": 27, "threshold": [1.1, 1.2, 1.3], "initial_rmse": 0.025337200859727085}
+{"learning_rate": 0.009117964225192702, "epochs": 68, "lag": 10, "threshold": [1.1, 1.2, 1.3], "initial_rmse": 0.03091996791627256}

@@ -26,11 +26,13 @@ warnings.filterwarnings("ignore")
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 # ==============================================================================
-# KONFIGURASI UTAMA (Samakan dengan Seed.ipynb & Skrip python 1.py)
+# KONFIGURASI UTAMA (Samakan dengan seed-eurusd.ipynb & fetch_data.py)
 # ==============================================================================
 PAIR = "eurusd"
 WINDOW = 60
 THRESHOLD = 1.3
+N_FEATURES = 4  # open, high, low, close (tanpa EMA)
+N_TARGETS = 3   # target_high, target_low, target_close
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=BASE_DIR / ".env")
@@ -103,6 +105,27 @@ def atomic_write_json(path: Path, payload):
 def inverse_transform_hlc(scaler, y_scaled: np.ndarray) -> np.ndarray:
     """Mengembalikan nilai scaled (N, 3) ke skala asli menggunakan scaler 1-kolom (open)."""
     return scaler.inverse_transform(y_scaled.reshape(-1, 1)).reshape(y_scaled.shape)
+
+
+def create_xy(X_data, y_data, lag: int):
+    X_data = np.asarray(X_data, dtype=np.float32)
+    y_data = np.asarray(y_data, dtype=np.float32)
+
+    if len(X_data) < lag:
+        return (
+            np.empty((0, lag, X_data.shape[1]), dtype=np.float32),
+            np.empty((0, y_data.shape[1]), dtype=np.float32),
+        )
+
+    X = []
+    y = []
+
+    # +1 agar baris terakhir (sampel terbaru / pemicu drift) ikut masuk
+    for i in range(lag, len(X_data) + 1):
+        X.append(X_data[i - lag:i])
+        y.append(y_data[i - 1])
+
+    return np.array(X, dtype=np.float32), np.array(y, dtype=np.float32)
 
 
 def insert_prediction_to_db(ts_dt, y_pred_unscaled: np.ndarray, y_pred_scaled: np.ndarray):
@@ -188,6 +211,7 @@ def save_state_safely(state_updates: dict):
         with open(STATE_PATH, "r") as f:
             current_state = json.load(f)
         current_state.update(state_updates)
+        current_state.pop("last_ema", None)
         atomic_write_json(STATE_PATH, current_state)
 
 
@@ -201,7 +225,7 @@ def model_versioning(model_list_rel, X_window, y_window, initial_rmse, current_m
             continue
         candidate_model = tf.keras.models.load_model(candidate_path)
         if candidate_model.name != current_model_name:
-            pred = candidate_model.predict_on_batch(X_window)
+            pred = np.asarray(candidate_model.predict_on_batch(X_window), dtype=np.float32)
             cand_rmse = float(root_mean_squared_error(y_window, pred))
             if cand_rmse < best_rmse:
                 best_rmse = cand_rmse
@@ -288,7 +312,7 @@ def main():
     try:
         fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        log_msg("Proses Skrip python 2.py lain masih berjalan (flock aktif). Keluar.")
+        log_msg("Proses operate_model.py lain masih berjalan (flock aktif). Keluar.")
         sys.exit(0)
 
     try:
@@ -327,19 +351,41 @@ def main():
 
         error_window = np.array(state.get("error_window", []), dtype=np.float32)
         if error_window.size == 0:
-            error_window = np.empty((0, 3), dtype=np.float32)
+            error_window = np.empty((0, N_TARGETS), dtype=np.float32)
+        elif error_window.ndim != 2 or error_window.shape[1] != N_TARGETS:
+            raise ValueError(
+                f"Shape error_window tidak sesuai ({error_window.shape}). "
+                f"Diharapkan 2D (*, {N_TARGETS}). Jalankan ulang seed-eurusd.ipynb."
+            )
 
         data_x_window = np.array(state.get("data_x_window", []), dtype=np.float32)
         if data_x_window.size == 0:
-            data_x_window = np.empty((0, lag, 5), dtype=np.float32)
+            data_x_window = np.empty((0, N_FEATURES), dtype=np.float32)
+        elif data_x_window.ndim != 2 or data_x_window.shape[1] != N_FEATURES:
+            raise ValueError(
+                f"Shape data_x_window tidak sesuai ({data_x_window.shape}). "
+                f"Diharapkan 2D (*, {N_FEATURES}) tanpa EMA. Jalankan ulang seed-eurusd.ipynb."
+            )
 
         data_y_window = np.array(state.get("data_y_window", []), dtype=np.float32)
         if data_y_window.size == 0:
-            data_y_window = np.empty((0, 3), dtype=np.float32)
+            data_y_window = np.empty((0, N_TARGETS), dtype=np.float32)
+        elif data_y_window.ndim != 2 or data_y_window.shape[1] != N_TARGETS:
+            raise ValueError(
+                f"Shape data_y_window tidak sesuai ({data_y_window.shape}). "
+                f"Diharapkan 2D (*, {N_TARGETS}). Jalankan ulang seed-eurusd.ipynb."
+            )
 
         model = tf.keras.models.load_model(BASE_DIR / active_model_rel)
         if not model.name:
             model.name = state.get("active_model_name", f"model_{Path(active_model_rel).stem}")
+
+        expected_shape = (None, lag, N_FEATURES)
+        if tuple(model.input_shape) != expected_shape:
+            raise ValueError(
+                f"Input shape model aktif {model.input_shape} tidak sesuai dengan konfigurasi "
+                f"tanpa EMA {expected_shape}. Pastikan model terbaru sudah disalin ke Models/."
+            )
 
         pso_module = None
         pso_sampler = None
@@ -357,8 +403,16 @@ def main():
 
             # 1. Evaluasi item yang sudah memiliki pasangan X dan Y (sliding window, versioning, fine-tuning)
             for item in ready_to_eval:
-                x_i = np.array([item["x"]], dtype=np.float32)
-                y_i = np.array([item["y"]], dtype=np.float32)
+                x_seq = np.array([item["x"]], dtype=np.float32)   # (1, lag, 4)
+                if x_seq.ndim != 3 or x_seq.shape[1] != lag or x_seq.shape[2] != N_FEATURES:
+                    raise ValueError(
+                        f"Shape input x pada queue ({x_seq.shape}) tidak sesuai "
+                        f"dengan (1, {lag}, {N_FEATURES})."
+                    )
+                # Sampel mentah terbaru (tanpa lookback) yang sejajar dengan target y_i
+                x_raw_i = x_seq[0, -1:, :]                        # (1, 4)
+                y_i = np.array([item["y"]], dtype=np.float32)     # (1, 3)
+
                 feat_ts_str = item["feature_timestamp"]
                 feat_ts_dt = pd.Timestamp(feat_ts_str).to_pydatetime()
                 targ_ts_str = item["timestamp"]
@@ -367,7 +421,7 @@ def main():
                 if item.get("predicted") and "y_pred_scaled" in item:
                     y_pred_scaled = np.array([item["y_pred_scaled"]], dtype=np.float32)
                 else:
-                    y_pred_scaled = model.predict_on_batch(x_i)
+                    y_pred_scaled = np.asarray(model.predict_on_batch(x_seq), dtype=np.float32)
                     y_pred_unscaled = inverse_transform_hlc(scaler_price, y_pred_scaled)
                     insert_prediction_to_db(feat_ts_dt, y_pred_unscaled, y_pred_scaled)
 
@@ -376,15 +430,19 @@ def main():
                 if len(error_window) > WINDOW:
                     error_window = error_window[-WINDOW:]
 
-                data_x_window = np.concatenate([data_x_window, x_i], axis=0)
+                # Simpan sampel mentah (2D) ke buffer adaptasi, jaga maksimal = WINDOW terbaru
+                data_x_window = np.concatenate([data_x_window, x_raw_i], axis=0)
                 data_y_window = np.concatenate([data_y_window, y_i], axis=0)
-                if len(data_x_window) == WINDOW + 1:
-                    data_x_window = np.delete(data_x_window, 0, axis=0)
-                    data_y_window = np.delete(data_y_window, 0, axis=0)
+                if len(data_x_window) > WINDOW:
+                    data_x_window = data_x_window[-WINDOW:]
+                    data_y_window = data_y_window[-WINDOW:]
 
                 if len(error_window) == WINDOW:
                     rmse_window = float(np.sqrt(np.mean(error_window)))
-                    log_msg(f"[{targ_ts_str}] RMSE SW = {rmse_window:.6f} (Threshold = {rmse_threshold:.6f})")
+                    log_msg(
+                        f"[{targ_ts_str}] RMSE SW = {rmse_window:.6f} (Threshold = {rmse_threshold:.6f}) | "
+                        f"error window = {len(error_window)} | raw data = {len(data_x_window)}"
+                    )
 
                     with closing(get_db_conn()) as conn:
                         with conn.cursor() as cur:
@@ -399,109 +457,126 @@ def main():
                             )
                         conn.commit()
 
-                    if rmse_window > rmse_threshold and len(data_x_window) == WINDOW:
-                        prev_model_name = model.name
-                        best_rel, _ = model_versioning(
-                            model_list, data_x_window, data_y_window, initial_rmse, prev_model_name
-                        )
-
-                        if best_rel is None:
+                    if rmse_window > rmse_threshold and len(data_x_window) >= WINDOW:
+                        # Bentuk lookback dari data_x_window & data_y_window sebelum versioning/fine-tuning
+                        X_ft, y_ft = create_xy(data_x_window, data_y_window, lag)
+                        if len(X_ft) == 0:
                             log_msg(
-                                f"[{targ_ts_str}] Concept drift terdeteksi! Fine tuning dari {prev_model_name} ke model_{next_model_number}..."
+                                f"[{targ_ts_str}] Skip adaptasi: raw data ({len(data_x_window)}) "
+                                f"kurang dari lag ({lag})."
                             )
-                            if pso_sampler is None:
-                                pso_module = optunahub.load_module("samplers/pso")
-                                pso_sampler = pso_module.PSOSampler(
-                                    n_particles=20,
-                                    inertia=0.8,
-                                    cognitive=1.5,
-                                    social=1.5,
-                                    seed=67,
-                                )
-
-                            model, new_rel, ft_lr, ft_epochs, ft_bs = finetuning_model(
-                                model,
-                                data_x_window,
-                                data_y_window,
-                                next_model_number,
-                                limit_lr,
-                                limit_epochs,
-                                pso_sampler,
-                            )
-                            active_model_rel = new_rel
-                            model_list.append(new_rel)
-
-                            detail_obj = {
-                                "action": "model_finetuning",
-                                "previous_model": prev_model_name,
-                                "new_model": model.name,
-                                "rmse_window": rmse_window,
-                                "lr": ft_lr,
-                                "epochs": ft_epochs,
-                                "batch_size": ft_bs,
-                            }
-                            with closing(get_db_conn()) as conn:
-                                with conn.cursor() as cur:
-                                    cur.execute(
-                                        """
-                                        INSERT INTO log (
-                                            timestamp, action, previous_model, new_model,
-                                            rmse_window, lr, epochs, batch_size, detail
-                                        )
-                                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                                        """,
-                                        (
-                                            targ_ts_dt,
-                                            "model_finetuning",
-                                            prev_model_name,
-                                            model.name,
-                                            rmse_window,
-                                            ft_lr,
-                                            ft_epochs,
-                                            ft_bs,
-                                            json.dumps(detail_obj),
-                                        ),
-                                    )
-                                conn.commit()
-
-                            next_model_number += 1
                         else:
-                            log_msg(
-                                f"[{targ_ts_str}] Concept drift terdeteksi! Model versioning dari {prev_model_name} ke {best_rel}."
+                            prev_model_name = model.name
+                            best_rel, _ = model_versioning(
+                                model_list, X_ft, y_ft, initial_rmse, prev_model_name
                             )
-                            model = tf.keras.models.load_model(BASE_DIR / best_rel)
-                            active_model_rel = best_rel
 
-                            detail_obj = {
-                                "action": "model_versioning",
-                                "previous_model": prev_model_name,
-                                "new_model": model.name,
-                                "rmse_window": rmse_window,
-                                "change_to": best_rel,
-                            }
-                            with closing(get_db_conn()) as conn:
-                                with conn.cursor() as cur:
-                                    cur.execute(
-                                        """
-                                        INSERT INTO log (
-                                            timestamp, action, previous_model, new_model,
-                                            rmse_window, detail
-                                        )
-                                        VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-                                        """,
-                                        (
-                                            targ_ts_dt,
-                                            "model_versioning",
-                                            prev_model_name,
-                                            model.name,
-                                            rmse_window,
-                                            json.dumps(detail_obj),
-                                        ),
+                            if best_rel is None:
+                                log_msg(
+                                    f"[{targ_ts_str}] Concept drift terdeteksi! Fine tuning dari "
+                                    f"{prev_model_name} ke model_{next_model_number} "
+                                    f"(raw={len(data_x_window)}, seq={len(X_ft)})..."
+                                )
+                                if pso_sampler is None:
+                                    pso_module = optunahub.load_module("samplers/pso")
+                                    pso_sampler = pso_module.PSOSampler(
+                                        n_particles=20,
+                                        inertia=0.8,
+                                        cognitive=1.5,
+                                        social=1.5,
+                                        seed=67,
                                     )
-                                conn.commit()
 
-                        data_x_window = np.empty((0, lag, 5), dtype=np.float32)
-                        data_y_window = np.empty((0, 3), dtype=np.float32)
+                                model, new_rel, ft_lr, ft_epochs, ft_bs = finetuning_model(
+                                    model,
+                                    X_ft,
+                                    y_ft,
+                                    next_model_number,
+                                    limit_lr,
+                                    limit_epochs,
+                                    pso_sampler,
+                                )
+                                active_model_rel = new_rel
+                                model_list.append(new_rel)
+
+                                detail_obj = {
+                                    "action": "model_finetuning",
+                                    "previous_model": prev_model_name,
+                                    "new_model": model.name,
+                                    "rmse_window": rmse_window,
+                                    "lr": ft_lr,
+                                    "epochs": ft_epochs,
+                                    "batch_size": ft_bs,
+                                    "raw_data_size": int(len(data_x_window)),
+                                    "seq_data_size": int(len(X_ft)),
+                                }
+                                with closing(get_db_conn()) as conn:
+                                    with conn.cursor() as cur:
+                                        cur.execute(
+                                            """
+                                            INSERT INTO log (
+                                                timestamp, action, previous_model, new_model,
+                                                rmse_window, lr, epochs, batch_size, detail
+                                            )
+                                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                                            """,
+                                            (
+                                                targ_ts_dt,
+                                                "model_finetuning",
+                                                prev_model_name,
+                                                model.name,
+                                                rmse_window,
+                                                ft_lr,
+                                                ft_epochs,
+                                                ft_bs,
+                                                json.dumps(detail_obj),
+                                            ),
+                                        )
+                                    conn.commit()
+
+                                next_model_number += 1
+                            else:
+                                log_msg(
+                                    f"[{targ_ts_str}] Concept drift terdeteksi! Model versioning dari "
+                                    f"{prev_model_name} ke {best_rel} "
+                                    f"(raw={len(data_x_window)}, seq={len(X_ft)})."
+                                )
+                                model = tf.keras.models.load_model(BASE_DIR / best_rel)
+                                active_model_rel = best_rel
+
+                                detail_obj = {
+                                    "action": "model_versioning",
+                                    "previous_model": prev_model_name,
+                                    "new_model": model.name,
+                                    "rmse_window": rmse_window,
+                                    "change_to": best_rel,
+                                    "raw_data_size": int(len(data_x_window)),
+                                    "seq_data_size": int(len(X_ft)),
+                                }
+                                with closing(get_db_conn()) as conn:
+                                    with conn.cursor() as cur:
+                                        cur.execute(
+                                            """
+                                            INSERT INTO log (
+                                                timestamp, action, previous_model, new_model,
+                                                rmse_window, detail
+                                            )
+                                            VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                                            """,
+                                            (
+                                                targ_ts_dt,
+                                                "model_versioning",
+                                                prev_model_name,
+                                                model.name,
+                                                rmse_window,
+                                                json.dumps(detail_obj),
+                                            ),
+                                        )
+                                    conn.commit()
+
+                            # Reset buffer data adaptasi (error_window & recent_scaled_rows TIDAK di-reset)
+                            data_x_window = np.empty((0, N_FEATURES), dtype=np.float32)
+                            data_y_window = np.empty((0, N_TARGETS), dtype=np.float32)
 
                 save_state_safely(
                     {
@@ -522,10 +597,15 @@ def main():
             for item in latest_snapshot:
                 if "x" in item and "y" not in item and not item.get("predicted", False):
                     x_i = np.array([item["x"]], dtype=np.float32)
+                    if x_i.ndim != 3 or x_i.shape[1] != lag or x_i.shape[2] != N_FEATURES:
+                        raise ValueError(
+                            f"Shape input x tail pada queue ({x_i.shape}) tidak sesuai "
+                            f"dengan (1, {lag}, {N_FEATURES})."
+                        )
                     feat_ts_str = item["feature_timestamp"]
                     feat_ts_dt = pd.Timestamp(feat_ts_str).to_pydatetime()
 
-                    y_pred_scaled = model.predict_on_batch(x_i)
+                    y_pred_scaled = np.asarray(model.predict_on_batch(x_i), dtype=np.float32)
                     y_pred_unscaled = inverse_transform_hlc(scaler_price, y_pred_scaled)
 
                     insert_prediction_to_db(feat_ts_dt, y_pred_unscaled, y_pred_scaled)
