@@ -23,8 +23,8 @@ from dukascopy_python.instruments import I_EUR_USD, I_USD_JPY
 # KONFIGURASI UTAMA (Samakan dengan seed-eurusd.ipynb & operate_model.py)
 # ==============================================================================
 PAIR = "eurusd"
-WINDOW = 60
-THRESHOLD = 1.3
+WINDOW = 120
+THRESHOLD = 1.1
 N_FEATURES = 4  # open, high, low, close (tanpa EMA)
 
 INITIAL_SLEEP_MIN = 4.0
